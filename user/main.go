@@ -30,19 +30,37 @@ type startCompetitionRequest struct {
 	CompetitionID int `json:"competition_id"`
 }
 
+type submitCompetitionProblemRequest struct {
+	Code      string `json:"code"`
+	Language  int    `json:"language"`
+	ProblemID int    `json:"problem_id"`
+}
+
 type ojAPIResponse struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 }
 
 type userSession struct {
-	Username               string
-	BearerToken            string
-	CompetitionJWTToken    string
-	LoginError             error
-	StartCompetitionError  error
-	StartCompetitionResult *ojAPIResponse
+	Username                string
+	BearerToken             string
+	CompetitionJWTToken     string
+	LoginError              error
+	StartCompetitionError   error
+	StartCompetitionResult  *ojAPIResponse
+	SubmitCompetitionError  error
+	SubmitCompetitionResult *ojAPIResponse
 }
+
+var submitCode = `#include <iostream>
+using namespace std;
+int main() { 
+	int n = 0; 
+	cin >> n;
+	cout << n << endl;
+	return 0; 
+}
+`
 
 func normalizeBearerToken(token string) string {
 	token = strings.TrimSpace(token)
@@ -165,8 +183,54 @@ func startCompetition(ctx context.Context, httpClient *http.Client, baseURL, bea
 	return competitionToken, &apiResp, nil
 }
 
-func parseStartTime(startAt string, startAfter time.Duration) (time.Time, error) {
-	return time.Now().Add(3 * time.Minute), nil
+func submitCompetitionProblem(ctx context.Context, httpClient *http.Client, baseURL, bearerToken, competitionJWTToken, code string) (*ojAPIResponse, error) {
+	u, err := url.Parse(strings.TrimRight(baseURL, "/") + "/api/online-judge-controller")
+	if err != nil {
+		return nil, fmt.Errorf("parse base url: %w", err)
+	}
+	q := u.Query()
+	q.Set("cmd", "SubmitCompetitionProblem")
+	u.RawQuery = q.Encode()
+
+	bodyBytes, err := json.Marshal(submitCompetitionProblemRequest{
+		Code:      code,
+		Language:  1,
+		ProblemID: 1,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", normalizeBearerToken(bearerToken))
+	req.Header.Set("X-Competition-JWT-Token", strings.TrimSpace(competitionJWTToken))
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+
+	var apiResp ojAPIResponse
+	if err := json.Unmarshal(respBody, &apiResp); err != nil {
+		return nil, fmt.Errorf("decode response: %w (raw=%s)", err, strings.TrimSpace(string(respBody)))
+	}
+	if apiResp.Code != 200 {
+		return &apiResp, fmt.Errorf("code=%d message=%s", apiResp.Code, apiResp.Message)
+	}
+	return &apiResp, nil
 }
 
 func main() {
@@ -177,8 +241,6 @@ func main() {
 	cPassword := pflag.String("password", "123456", "user password")
 	cStartIndex := pflag.Int("start", 1, "start index for username")
 	cCompetitionID := pflag.Int("competition-id", 0, "competition id")
-	cStartAt := pflag.String("start-at", "", "start time, RFC3339 or '2006-01-02 15:04:05' (local)")
-	cStartAfter := pflag.Duration("start-after", 0, "delay duration before starting competition")
 	pflag.Parse()
 
 	if *cReplicas <= 0 {
@@ -199,12 +261,6 @@ func main() {
 	if strings.TrimSpace(*cPassword) == "" {
 		panic("password is empty")
 	}
-
-	startTime, err := parseStartTime(*cStartAt, *cStartAfter)
-	if err != nil {
-		panic(err)
-	}
-	fmt.Printf("start competition at: %s\n", startTime.Format(time.RFC3339Nano))
 
 	httpClient := &http.Client{Timeout: 10 * time.Second}
 	ctx := context.Background()
@@ -231,6 +287,16 @@ func main() {
 				return
 			}
 			s.BearerToken = token
+
+			competitionToken, resp, err := startCompetition(ctx, httpClient, *cBaseURL, s.BearerToken, *cCompetitionID)
+			if resp != nil {
+				s.StartCompetitionResult = resp
+			}
+			if err != nil {
+				s.StartCompetitionError = err
+				return
+			}
+			s.CompetitionJWTToken = competitionToken
 		}(sess)
 	}
 	wg.Wait()
@@ -246,41 +312,6 @@ func main() {
 		panic("no users logged in successfully")
 	}
 
-	startCh := make(chan struct{})
-	wait := time.Until(startTime)
-	if wait > 0 {
-		time.AfterFunc(wait, func() { close(startCh) })
-		fmt.Printf("waiting %s...\n", wait.String())
-	} else {
-		close(startCh)
-	}
-
-	var startWg sync.WaitGroup
-	for _, sess := range sessions {
-		if sess.LoginError != nil || sess.BearerToken == "" {
-			continue
-		}
-		startWg.Add(1)
-		go func(s *userSession) {
-			defer startWg.Done()
-			<-startCh
-
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			token, resp, err := startCompetition(ctx, httpClient, *cBaseURL, s.BearerToken, *cCompetitionID)
-			if resp != nil {
-				s.StartCompetitionResult = resp
-			}
-			if err != nil {
-				s.StartCompetitionError = err
-				return
-			}
-			s.CompetitionJWTToken = token
-		}(sess)
-	}
-	startWg.Wait()
-
 	var startOK int
 	for _, s := range sessions {
 		if s.LoginError == nil && s.StartCompetitionError == nil && s.CompetitionJWTToken != "" {
@@ -295,6 +326,65 @@ func main() {
 			}
 			if s.StartCompetitionError != nil {
 				fmt.Printf("start failed: %s: %v\n", s.Username, s.StartCompetitionError)
+			}
+		}
+	}
+
+	if startOK == 0 {
+		panic("no users started competition successfully")
+	}
+
+	submitTime := time.Now().Add(3 * time.Minute)
+	fmt.Printf("submit at: %s\n", submitTime.Format(time.RFC3339Nano))
+
+	submitCh := make(chan struct{})
+	wait := time.Until(submitTime)
+	if wait > 0 {
+		time.AfterFunc(wait, func() { close(submitCh) })
+		fmt.Printf("waiting %s before submitting...\n", wait.String())
+	} else {
+		close(submitCh)
+	}
+
+	var submitWg sync.WaitGroup
+	for _, sess := range sessions {
+		if sess.LoginError != nil || sess.StartCompetitionError != nil || sess.BearerToken == "" || sess.CompetitionJWTToken == "" {
+			continue
+		}
+		submitWg.Add(1)
+		go func(s *userSession) {
+			defer submitWg.Done()
+			<-submitCh
+
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			resp, err := submitCompetitionProblem(ctx, httpClient, *cBaseURL, s.BearerToken, s.CompetitionJWTToken, submitCode)
+			if resp != nil {
+				s.SubmitCompetitionResult = resp
+			}
+			if err != nil {
+				s.SubmitCompetitionError = err
+				return
+			}
+		}(sess)
+	}
+	submitWg.Wait()
+
+	var submitOK int
+	for _, s := range sessions {
+		if s.LoginError == nil && s.StartCompetitionError == nil && s.SubmitCompetitionError == nil && s.SubmitCompetitionResult != nil {
+			submitOK++
+		}
+	}
+	fmt.Printf("submit finished: ok=%d failed=%d\n", submitOK, startOK-submitOK)
+	if submitOK != startOK {
+		for _, s := range sessions {
+			if s.LoginError != nil || s.StartCompetitionError != nil {
+				continue
+			}
+			if s.SubmitCompetitionError != nil {
+				fmt.Printf("submit failed: %s: %v\n", s.Username, s.SubmitCompetitionError)
 			}
 		}
 	}
