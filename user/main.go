@@ -153,7 +153,7 @@ func startCompetition(ctx context.Context, httpClient *http.Client, baseURL, bea
 	if err := json.Unmarshal(respBody, &apiResp); err != nil {
 		return "", nil, fmt.Errorf("decode response: %w (raw=%s)", err, strings.TrimSpace(string(respBody)))
 	}
-	if apiResp.Code != 0 {
+	if apiResp.Code != 200 {
 		return "", &apiResp, fmt.Errorf("code=%d message=%s", apiResp.Code, apiResp.Message)
 	}
 
@@ -166,17 +166,7 @@ func startCompetition(ctx context.Context, httpClient *http.Client, baseURL, bea
 }
 
 func parseStartTime(startAt string, startAfter time.Duration) (time.Time, error) {
-	startAt = strings.TrimSpace(startAt)
-	if startAt == "" {
-		return time.Now().Add(startAfter), nil
-	}
-	if t, err := time.Parse(time.RFC3339, startAt); err == nil {
-		return t, nil
-	}
-	if t, err := time.ParseInLocation("2006-01-02 15:04:05", startAt, time.Local); err == nil {
-		return t, nil
-	}
-	return time.Time{}, fmt.Errorf("invalid start-at: %s", startAt)
+	return time.Now().Add(3 * time.Minute), nil
 }
 
 func main() {
